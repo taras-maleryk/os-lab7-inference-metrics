@@ -17,12 +17,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #pragma comment(lib, "Ws2_32.lib")
@@ -39,7 +41,7 @@ constexpr int kExitNetwork = 2;
 constexpr int kExitConnectionLost = 3;
 constexpr int kExitHelloRejected = 4;
 
-std::mutex g_out_mu;  // захищає вивід у консоль
+std::mutex g_out_mu;  // щоб рядки з різних потоків не перемішувались у консолі
 
 void say(const std::string& text) {
     std::lock_guard<std::mutex> lk(g_out_mu);
@@ -175,6 +177,161 @@ private:
     int last_error_ = 0;
 };
 
+// Результат одного запиту.
+enum class Outcome { Reply, Disconnected, LocalError };
+
+class Client {
+public:
+    Client(SOCKET s, std::string id) : sock_(s), id_(std::move(id)) {}
+
+    ~Client() { stop(); }
+
+    void start() { reader_ = std::thread(&Client::reader_loop, this); }
+
+    // Закриває сокет; recv у потоці читання повертає помилку, і потік завершується.
+    void stop() {
+        if (sock_ != INVALID_SOCKET) {
+            shutdown(sock_, SD_BOTH);
+            closesocket(sock_);
+            sock_ = INVALID_SOCKET;
+        }
+        if (reader_.joinable()) reader_.join();
+    }
+
+    bool closed() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return closed_;
+    }
+
+    std::string close_reason() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return close_reason_;
+    }
+
+    // Надсилає один REQ і чекає на RES з тим самим request_id.
+    // На з'єднанні одночасно лише один активний REQ.
+    Outcome request(const std::string& op, const std::vector<std::string>& args,
+                    std::string& reply, long long& rid, std::string& error) {
+        // Поля не можуть містити ';' (розділювач протоколу).
+        for (const auto& a : args) {
+            if (a.find(';') != std::string::npos) {
+                error = "field must not contain ';'";
+                return Outcome::LocalError;
+            }
+        }
+
+        std::unique_lock<std::mutex> lk(mu_);
+        if (closed_) return Outcome::Disconnected;
+
+        rid = next_request_id_++;
+        std::string frame = "REQ;" + std::to_string(rid) + ";" + id_ + ";" + op;
+        for (const auto& a : args) frame += ";" + a;
+        frame += "\n";
+        if (frame.size() > kMaxReq) {
+            error = "request is longer than 512 bytes";
+            return Outcome::LocalError;
+        }
+
+        pending_id_ = rid;
+        has_reply_ = false;
+        lk.unlock();
+
+        bool sent;
+        {
+            std::lock_guard<std::mutex> wlk(send_mu_);  // окремий mutex запису в сокет
+            sent = send_all(sock_, frame);
+        }
+        if (!sent) mark_closed("send failed, WSA error " + std::to_string(WSAGetLastError()));
+
+        lk.lock();
+        cv_.wait(lk, [this] { return has_reply_ || closed_; });
+        pending_id_ = 0;
+        if (has_reply_) {
+            reply = reply_;
+            has_reply_ = false;
+            return Outcome::Reply;
+        }
+        return Outcome::Disconnected;
+    }
+
+private:
+    // Окремий потік читання: приймає і RES, і EVT, навіть коли користувач
+    // нічого не вводить. RES розпізнається за request_id, EVT - за типом.
+    void reader_loop() {
+        LineReader in(sock_);
+        std::string line;
+        for (;;) {
+            const LineReader::Result r = in.next(line);
+            if (r == LineReader::Result::Line) {
+                handle_frame(line);
+                continue;
+            }
+            if (r == LineReader::Result::Closed)
+                mark_closed("server closed the connection");
+            else if (r == LineReader::Result::TooLong)
+                mark_closed("frame from server is longer than 4096 bytes");
+            else
+                mark_closed("recv failed, WSA error " + std::to_string(in.last_error()));
+            return;
+        }
+    }
+
+    void handle_frame(const std::string& line) {
+        const std::vector<std::string> f = split(line, ';');
+
+        if (f[0] == "EVT") {
+            if (f.size() == 5 && f[1] == "SLOW")
+                say("<< EVT SLOW: event=" + f[2] + " model=" + f[3] + " ms=" + f[4] + "   [" + line + "]");
+            else
+                say("<< EVT " + line);
+            return;
+        }
+
+        if (f[0] == "RES" && f.size() >= 3) {
+            const long long rid = std::atoll(f[1].c_str());
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (rid != 0 && rid == pending_id_ && !has_reply_) {
+                    reply_ = line;
+                    has_reply_ = true;
+                    cv_.notify_all();
+                    return;
+                }
+            }
+            say("<< RES with unknown request_id: " + line);
+            return;
+        }
+
+        say("<< unexpected frame: " + line);
+    }
+
+    void mark_closed(const std::string& reason) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!closed_) {
+                closed_ = true;
+                close_reason_ = reason;
+            }
+        }
+        cv_.notify_all();
+    }
+
+    SOCKET sock_;
+    std::string id_;
+    std::thread reader_;
+
+    std::mutex send_mu_;
+
+    std::mutex mu_;  // захищає поля нижче
+    std::condition_variable cv_;
+    long long next_request_id_ = 1;
+    long long pending_id_ = 0;  // 0 - немає активного REQ
+    bool has_reply_ = false;
+    std::string reply_;
+    bool closed_ = false;
+    std::string close_reason_;
+};
+
 void print_help() {
     say("commands:\n"
         "  PROBE <token>\n"
@@ -195,37 +352,6 @@ bool parse_command(const std::string& input, std::string& op, std::vector<std::s
     args.clear();
     while (ss >> word) args.push_back(word);
     return true;
-}
-
-// Надсилає один REQ і чекає RES з тим самим request_id у цьому ж потоці.
-// Події EVT, що прийшли раніше за відповідь, просто друкуються.
-bool request(SOCKET s, LineReader& in, const std::string& id, long long rid,
-             const std::string& op, const std::vector<std::string>& args, std::string& reply) {
-    for (const auto& a : args) {
-        if (a.find(';') != std::string::npos) {
-            say("!! not sent: field must not contain ';'");
-            return true;
-        }
-    }
-    std::string frame = "REQ;" + std::to_string(rid) + ";" + id + ";" + op;
-    for (const auto& a : args) frame += ";" + a;
-    frame += "\n";
-    if (frame.size() > kMaxReq) {
-        say("!! not sent: request is longer than 512 bytes");
-        return true;
-    }
-    if (!send_all(s, frame)) return false;
-
-    std::string line;
-    for (;;) {
-        if (in.next(line) != LineReader::Result::Line) return false;
-        const std::vector<std::string> f = split(line, ';');
-        if (f[0] == "RES" && f.size() >= 3 && std::atoll(f[1].c_str()) == rid) {
-            reply = line;
-            return true;
-        }
-        say("<< " + line);
-    }
 }
 
 }  // namespace
@@ -256,48 +382,63 @@ int main(int argc, char** argv) {
     say("connected to " + opt.host + ":" + std::to_string(opt.port));
 
     int exit_code = kExitOk;
-    LineReader in(s);
-    long long next_rid = 1;
-    std::string reply;
+    {
+        Client client(s, opt.id);
+        client.start();
 
-    // Автоматичний HELLO - перший запит сеансу.
-    if (!request(s, in, opt.id, next_rid++, "HELLO", {}, reply)) {
-        say("!! connection lost during HELLO");
-        exit_code = kExitConnectionLost;
-    } else {
-        say(">> " + reply);
-        if (split(reply, ';')[2] != "OK") {
-            say("!! HELLO rejected (id " + opt.id + " is busy?)");
-            exit_code = kExitHelloRejected;
-        }
-    }
-
-    if (exit_code == kExitOk) {
-        print_help();
-        std::string input;
-        for (;;) {
-            if (!std::getline(std::cin, input)) input = "QUIT";
-
-            std::string op;
-            std::vector<std::string> args;
-            if (!parse_command(input, op, args)) continue;
-            if (op == "HELP") {
-                print_help();
-                continue;
-            }
-            reply.clear();
-            if (!request(s, in, opt.id, next_rid++, op, args, reply)) {
-                say("!! connection lost");
-                exit_code = kExitConnectionLost;
-                break;
-            }
-            if (reply.empty()) continue;  // запит не надіслано (локальна помилка)
+        // Автоматичний HELLO - перший запит сеансу.
+        std::string reply, error;
+        long long rid = 0;
+        const Outcome hello = client.request("HELLO", {}, reply, rid, error);
+        if (hello != Outcome::Reply) {
+            say("!! connection lost during HELLO: " + client.close_reason());
+            exit_code = kExitConnectionLost;
+        } else {
             say(">> " + reply);
-            if (op == "QUIT" && reply.find(";OK;BYE") != std::string::npos) break;
+            if (split(reply, ';')[2] != "OK") {
+                say("!! HELLO rejected (id " + opt.id + " is busy?)");
+                exit_code = kExitHelloRejected;
+            }
         }
+
+        if (exit_code == kExitOk) {
+            print_help();
+            std::string input;
+            for (;;) {
+                if (!std::getline(std::cin, input)) {
+                    input = "QUIT";  // кінець вводу - завершуємо сеанс коректно
+                }
+                if (client.closed()) {
+                    exit_code = kExitConnectionLost;
+                    break;
+                }
+
+                std::string op;
+                std::vector<std::string> args;
+                if (!parse_command(input, op, args)) continue;
+                if (op == "HELP") {
+                    print_help();
+                    continue;
+                }
+
+                const Outcome out = client.request(op, args, reply, rid, error);
+                if (out == Outcome::LocalError) {
+                    say("!! not sent: " + error);
+                    continue;
+                }
+                if (out == Outcome::Disconnected) {
+                    say("!! connection lost: " + client.close_reason());
+                    exit_code = kExitConnectionLost;
+                    break;
+                }
+
+                say(">> " + reply);
+                if (op == "QUIT" && reply.find(";OK;BYE") != std::string::npos) break;
+            }
+        }
+        client.stop();  // закриває сокет і чекає на завершення потоку читання
     }
 
-    closesocket(s);
     WSACleanup();
     say("client " + opt.id + " finished, exit code " + std::to_string(exit_code));
     return exit_code;
