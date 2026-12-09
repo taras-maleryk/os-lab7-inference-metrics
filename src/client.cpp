@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +34,7 @@ namespace {
 
 constexpr size_t kMaxReq = 512;   // максимальний розмір REQ разом з LF
 constexpr size_t kMaxRes = 4096;  // максимальний розмір RES/EVT разом з LF
+constexpr int kReplyTimeoutSec = 10;  // строк очікування відповіді на активний REQ
 
 // Коди завершення процесу.
 constexpr int kExitOk = 0;
@@ -178,7 +180,7 @@ private:
 };
 
 // Результат одного запиту.
-enum class Outcome { Reply, Disconnected, LocalError };
+enum class Outcome { Reply, Timeout, Disconnected, LocalError };
 
 class Client {
 public:
@@ -190,12 +192,19 @@ public:
 
     // Закриває сокет; recv у потоці читання повертає помилку, і потік завершується.
     void stop() {
+        expect_close();
         if (sock_ != INVALID_SOCKET) {
             shutdown(sock_, SD_BOTH);
             closesocket(sock_);
             sock_ = INVALID_SOCKET;
         }
         if (reader_.joinable()) reader_.join();
+    }
+
+    // Після QUIT сервер сам закриває з'єднання - це не аварія, не друкуємо попередження.
+    void expect_close() {
+        std::lock_guard<std::mutex> lk(mu_);
+        expect_close_ = true;
     }
 
     bool closed() {
@@ -244,14 +253,15 @@ public:
         if (!sent) mark_closed("send failed, WSA error " + std::to_string(WSAGetLastError()));
 
         lk.lock();
-        cv_.wait(lk, [this] { return has_reply_ || closed_; });
+        cv_.wait_for(lk, std::chrono::seconds(kReplyTimeoutSec),
+                     [this] { return has_reply_ || closed_; });
         pending_id_ = 0;
         if (has_reply_) {
             reply = reply_;
             has_reply_ = false;
             return Outcome::Reply;
         }
-        return Outcome::Disconnected;
+        return closed_ ? Outcome::Disconnected : Outcome::Timeout;
     }
 
 private:
@@ -298,7 +308,8 @@ private:
                     return;
                 }
             }
-            say("<< RES with unknown request_id: " + line);
+            // Відповідь прийшла вже після тайм-ауту - показуємо, але не плутаємо з поточною.
+            say("<< late RES for request " + f[1] + ": " + line);
             return;
         }
 
@@ -306,14 +317,21 @@ private:
     }
 
     void mark_closed(const std::string& reason) {
+        bool first = false;
+        bool idle = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!closed_) {
                 closed_ = true;
                 close_reason_ = reason;
+                first = true;
+                idle = (pending_id_ == 0) && !expect_close_;
             }
         }
         cv_.notify_all();
+        // Якщо є активний REQ, про втрату зв'язку повідомить потік, що його чекає.
+        if (first && idle)
+            say("!! connection lost: " + reason + ". Press Enter to exit.");
     }
 
     SOCKET sock_;
@@ -329,6 +347,7 @@ private:
     bool has_reply_ = false;
     std::string reply_;
     bool closed_ = false;
+    bool expect_close_ = false;
     std::string close_reason_;
 };
 
@@ -352,6 +371,16 @@ bool parse_command(const std::string& input, std::string& op, std::vector<std::s
     args.clear();
     while (ss >> word) args.push_back(word);
     return true;
+}
+
+// Повідомлення, коли відповіді немає: результат невідомий, автоматично не повторюємо.
+void report_unknown(const std::string& why, long long rid, const std::string& op) {
+    std::string msg = "!! " + why + ": result of request " + std::to_string(rid) + " (" + op + ") is UNKNOWN";
+    if (op == "OBS")
+        msg += ". The record may or may not be accepted; it is NOT resent automatically. Check with STATS.";
+    else
+        msg += ". It is not resent automatically.";
+    say(msg);
 }
 
 }  // namespace
@@ -391,7 +420,7 @@ int main(int argc, char** argv) {
         long long rid = 0;
         const Outcome hello = client.request("HELLO", {}, reply, rid, error);
         if (hello != Outcome::Reply) {
-            say("!! connection lost during HELLO: " + client.close_reason());
+            report_unknown(hello == Outcome::Timeout ? "no reply in 10 s" : "connection lost", rid, "HELLO");
             exit_code = kExitConnectionLost;
         } else {
             say(">> " + reply);
@@ -421,13 +450,18 @@ int main(int argc, char** argv) {
                     continue;
                 }
 
+                if (op == "QUIT") client.expect_close();
                 const Outcome out = client.request(op, args, reply, rid, error);
                 if (out == Outcome::LocalError) {
                     say("!! not sent: " + error);
                     continue;
                 }
+                if (out == Outcome::Timeout) {
+                    report_unknown("no reply in " + std::to_string(kReplyTimeoutSec) + " s", rid, op);
+                    continue;
+                }
                 if (out == Outcome::Disconnected) {
-                    say("!! connection lost: " + client.close_reason());
+                    report_unknown("connection lost (" + client.close_reason() + ")", rid, op);
                     exit_code = kExitConnectionLost;
                     break;
                 }
