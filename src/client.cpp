@@ -15,11 +15,13 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -27,6 +29,7 @@
 
 namespace {
 
+constexpr size_t kMaxReq = 512;   // максимальний розмір REQ разом з LF
 constexpr size_t kMaxRes = 4096;  // максимальний розмір RES/EVT разом з LF
 
 // Коди завершення процесу.
@@ -93,6 +96,11 @@ std::vector<std::string> split(const std::string& s, char sep) {
     }
     out.push_back(cur);
     return out;
+}
+
+std::string to_upper(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return s;
 }
 
 // Підключення до 127.0.0.1:<port>. При помилці повертає INVALID_SOCKET,
@@ -167,6 +175,59 @@ private:
     int last_error_ = 0;
 };
 
+void print_help() {
+    say("commands:\n"
+        "  PROBE <token>\n"
+        "  OBS <event_id> <M1|M2> <ms> <tokens> <OK|ERR>\n"
+        "  STATS <M1|M2>\n"
+        "  SUB_ALERT <M1|M2|ALL>\n"
+        "  METRICS\n"
+        "  QUIT\n"
+        "  HELP");
+}
+
+// Розбирає рядок користувача "OBS E1 M1 100 20 OK" на команду та аргументи.
+bool parse_command(const std::string& input, std::string& op, std::vector<std::string>& args) {
+    std::istringstream ss(input);
+    std::string word;
+    if (!(ss >> word)) return false;
+    op = to_upper(word);
+    args.clear();
+    while (ss >> word) args.push_back(word);
+    return true;
+}
+
+// Надсилає один REQ і чекає RES з тим самим request_id у цьому ж потоці.
+// Події EVT, що прийшли раніше за відповідь, просто друкуються.
+bool request(SOCKET s, LineReader& in, const std::string& id, long long rid,
+             const std::string& op, const std::vector<std::string>& args, std::string& reply) {
+    for (const auto& a : args) {
+        if (a.find(';') != std::string::npos) {
+            say("!! not sent: field must not contain ';'");
+            return true;
+        }
+    }
+    std::string frame = "REQ;" + std::to_string(rid) + ";" + id + ";" + op;
+    for (const auto& a : args) frame += ";" + a;
+    frame += "\n";
+    if (frame.size() > kMaxReq) {
+        say("!! not sent: request is longer than 512 bytes");
+        return true;
+    }
+    if (!send_all(s, frame)) return false;
+
+    std::string line;
+    for (;;) {
+        if (in.next(line) != LineReader::Result::Line) return false;
+        const std::vector<std::string> f = split(line, ';');
+        if (f[0] == "RES" && f.size() >= 3 && std::atoll(f[1].c_str()) == rid) {
+            reply = line;
+            return true;
+        }
+        say("<< " + line);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -195,20 +256,44 @@ int main(int argc, char** argv) {
     say("connected to " + opt.host + ":" + std::to_string(opt.port));
 
     int exit_code = kExitOk;
+    LineReader in(s);
+    long long next_rid = 1;
+    std::string reply;
 
     // Автоматичний HELLO - перший запит сеансу.
-    const std::string hello = "REQ;1;" + opt.id + ";HELLO\n";
-    LineReader in(s);
-    std::string reply;
-    if (!send_all(s, hello) || in.next(reply) != LineReader::Result::Line) {
+    if (!request(s, in, opt.id, next_rid++, "HELLO", {}, reply)) {
         say("!! connection lost during HELLO");
         exit_code = kExitConnectionLost;
     } else {
         say(">> " + reply);
-        const std::vector<std::string> f = split(reply, ';');
-        if (f.size() < 3 || f[2] != "OK") {
+        if (split(reply, ';')[2] != "OK") {
             say("!! HELLO rejected (id " + opt.id + " is busy?)");
             exit_code = kExitHelloRejected;
+        }
+    }
+
+    if (exit_code == kExitOk) {
+        print_help();
+        std::string input;
+        for (;;) {
+            if (!std::getline(std::cin, input)) input = "QUIT";
+
+            std::string op;
+            std::vector<std::string> args;
+            if (!parse_command(input, op, args)) continue;
+            if (op == "HELP") {
+                print_help();
+                continue;
+            }
+            reply.clear();
+            if (!request(s, in, opt.id, next_rid++, op, args, reply)) {
+                say("!! connection lost");
+                exit_code = kExitConnectionLost;
+                break;
+            }
+            if (reply.empty()) continue;  // запит не надіслано (локальна помилка)
+            say(">> " + reply);
+            if (op == "QUIT" && reply.find(";OK;BYE") != std::string::npos) break;
         }
     }
 
