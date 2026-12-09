@@ -1,0 +1,52 @@
+# Папки збірки та виводу
+out/
+build/
+bin/
+x64/
+x86/
+Debug/
+Release/
+CMakeFiles/
+CMakeCache.txt
+
+# Скомпільовані файли та артефакти MSVC / MinGW
+*.exe
+*.dll
+*.lib
+*.exp
+*.obj
+*.o
+*.pdb
+*.ilk
+*.idb
+*.tlog
+*.log
+*.tmp
+
+# Локальні CSV із тестових запусків (фінальні за потреби додаються через git add -f)
+inference_metrics.csv
+aggregator_journal.csv
+server_journal.csv
+journal.csv
+
+# Visual Studio, VS Code, CLion
+.vs/
+.vscode/
+.idea/
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.suo
+*.user
+*.sdf
+*.opensdf
+*.VC.db
+*.VC.opendb
+*.cachefile
+
+# Системні файли та внутрішні нотатки команди
+Thumbs.db
+Desktop.ini
+.DS_Store
+TEAM_HANDOFF.md
