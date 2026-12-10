@@ -16,7 +16,6 @@
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -141,15 +140,22 @@ bool pipe_io(bool writing, char* data, DWORD size, DWORD& transferred, Clock::ti
             ok = FALSE;
         } else ok = GetOverlappedResult(g_pipe, &overlap, &transferred, FALSE);
     }
+    const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
     CloseHandle(overlap.hEvent);
-    return ok && transferred > 0 && Clock::now() <= deadline;
+    const bool completed = ok && transferred > 0 && Clock::now() <= deadline;
+    if (!completed) journal("SERVER", "0", writing ? "PIPE_WRITE" : "PIPE_READ",
+        "WIN32:" + std::to_string(error), remaining_ms(deadline) ? "IO_FAILED" : "TIMEOUT");
+    return completed;
 }
 
 // Lock, connect, write and read share ONE budget. Never retry an uncertain OBS.
 bool exchange(const std::string& request, Clock::time_point deadline,
     const std::function<bool(const std::string&)>& validate) {
     std::unique_lock<std::timed_mutex> lock(g_pipe_mutex, std::defer_lock);
-    if (!lock.try_lock_until(deadline)) return false;
+    if (!lock.try_lock_until(deadline)) {
+        journal("SERVER", "0", "PIPE_LOCK", "TIMEOUT");
+        return false;
+    }
     if (g_pipe == INVALID_HANDLE_VALUE) {
         g_pipe = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
             OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
@@ -159,7 +165,10 @@ bool exchange(const std::string& request, Clock::time_point deadline,
                     OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
         }
     }
-    if (g_pipe == INVALID_HANDLE_VALUE) return false;
+    if (g_pipe == INVALID_HANDLE_VALUE) {
+        journal("SERVER", "0", "PIPE_CONNECT", "WIN32:" + std::to_string(GetLastError()));
+        return false;
+    }
     std::string data = request;
     size_t sent = 0;
     while (sent < data.size()) {
@@ -178,6 +187,7 @@ bool exchange(const std::string& request, Clock::time_point deadline,
         if (c == '\n') {
             if (!reply.empty() && reply.back() == '\r') reply.pop_back();
             if (validate(reply)) return true;
+            journal("SERVER", "0", "PIPE_REPLY", "INVALID");
             close_pipe();
             return false;
         }
@@ -193,6 +203,7 @@ bool send_all(const std::shared_ptr<Session>& client, const std::string& frame,
     std::unique_lock<std::timed_mutex> lock(client->write_mutex, std::defer_lock);
     if (!lock.try_lock_until(deadline)) {
         client->closing = true;
+        journal(session_id(client), "0", "SEND", "LOCK_TIMEOUT");
         return false;
     }
     if (client->closing || client->socket == INVALID_SOCKET || frame.size() > 4096) return false;
@@ -212,6 +223,8 @@ bool send_all(const std::shared_ptr<Session>& client, const std::string& frame,
     }
     if (sent == frame.size()) return true;
     client->closing = true;
+    journal(session_id(client), "0", "SEND", "WSA:" + std::to_string(WSAGetLastError()),
+        Clock::now() >= deadline ? "TIMEOUT" : "FAILED");
     shutdown(client->socket, SD_BOTH);
     return false;
 }
@@ -316,34 +329,34 @@ bool handle_frame(const std::shared_ptr<Session>& client, const std::string& lin
     bool helper_error = false;
     const auto deadline = Clock::now() + std::chrono::milliseconds(8500);
     const bool exchanged = exchange(request, deadline, [&](const std::string& reply) {
-    const auto a = split(reply);
-    if (a.size() == 3 && a[0] == "ERR" && a[1] == req &&
-        (a[2] == "BAD_REQUEST" || a[2] == "UNKNOWN_OP" || a[2] == "NOT_FOUND" ||
-         a[2] == "DUPLICATE" || a[2] == "BUSY")) {
-        response = a[2]; helper_error = true; return true;
-    }
-    if (a.size() >= 3 && a[0] == "ACK" && a[1] == req && a[2] == op) {
-        if (op == "PROBE" && a.size() == 4 && a[3] == f[4]) { response = a[3]; return true; }
-        if (op == "OBS") {
-            const bool slow = f[8] == "OK" && ms >= 300;
-            if ((!slow && a.size() == 4 && a[3] == "NORMAL") ||
-                (slow && a.size() == 7 && a[3] == "SLOW" && a[4] == f[4] &&
-                    a[5] == f[5] && a[6] == std::to_string(ms))) { response = "ACCEPTED"; return true; }
+        const auto a = split(reply);
+        if (a.size() == 3 && a[0] == "ERR" && a[1] == req &&
+            (a[2] == "BAD_REQUEST" || a[2] == "UNKNOWN_OP" || a[2] == "NOT_FOUND" ||
+             a[2] == "DUPLICATE" || a[2] == "BUSY")) {
+            response = a[2]; helper_error = true; return true;
         }
-        if (op == "STATS" && a.size() == 9 && a[3] == f[4]) {
-            long long total = 0, successful = 0, failed = 0, mean = 0, sum = 0;
-            if (number(a[4], 0, 1000, total) && number(a[5], 0, total, successful) &&
-                number(a[6], 0, total, failed) && total == successful + failed &&
-                number(a[8], 0, 100000000, sum) &&
-                ((successful == 0 && a[7] == "NA" && sum == 0) ||
-                 (successful > 0 && number(a[7], 1, 100000, mean)))) {
-                response = a[3] + ";total=" + a[4] + ";ok=" + a[5] + ";err=" + a[6] +
-                    ";mean_ms=" + a[7] + ";tokens=" + a[8];
-                return true;
+        if (a.size() >= 3 && a[0] == "ACK" && a[1] == req && a[2] == op) {
+            if (op == "PROBE" && a.size() == 4 && a[3] == f[4]) { response = a[3]; return true; }
+            if (op == "OBS") {
+                const bool slow = f[8] == "OK" && ms >= 300;
+                if ((!slow && a.size() == 4 && a[3] == "NORMAL") ||
+                    (slow && a.size() == 7 && a[3] == "SLOW" && a[4] == f[4] &&
+                        a[5] == f[5] && a[6] == std::to_string(ms))) { response = "ACCEPTED"; return true; }
+            }
+            if (op == "STATS" && a.size() == 9 && a[3] == f[4]) {
+                long long total = 0, successful = 0, failed = 0, mean = 0, sum = 0;
+                if (number(a[4], 0, 1000, total) && number(a[5], 0, total, successful) &&
+                    number(a[6], 0, total, failed) && total == successful + failed &&
+                    number(a[8], 0, 100000000, sum) &&
+                    ((successful == 0 && a[7] == "NA" && sum == 0) ||
+                     (successful > 0 && number(a[7], 1, 100000, mean)))) {
+                    response = a[3] + ";total=" + a[4] + ";ok=" + a[5] + ";err=" + a[6] +
+                        ";mean_ms=" + a[7] + ";tokens=" + a[8];
+                    return true;
+                }
             }
         }
-    }
-    return false;
+        return false;
     });
     if (!exchanged) return error("HELPER_ERROR");
     if (helper_error) return error(response);
@@ -374,7 +387,7 @@ void serve_client(std::shared_ptr<Session> client) {
             journal(session_id(client), "0", "RECV", "WSA:" + std::to_string(WSAGetLastError()));
             break;
         }
-        for (int i = 0; i < n && keep; ++i) {
+        for (int i = 0; i < n && keep && !stopping() && !client->closing; ++i) {
             buffer.push_back(chunk[i]);
             if (buffer.size() > 512 || (buffer.size() == 512 && chunk[i] != '\n')) {
                 const auto f = split(buffer);
@@ -426,7 +439,12 @@ int main(int argc, char** argv) {
     SetConsoleCtrlHandler(console_control, TRUE);
     WSADATA wsa{};
     const int startup = WSAStartup(MAKEWORD(2, 2), &wsa);
-    if (startup != 0) { CloseHandle(g_stop); return 1; }
+    if (startup != 0) {
+        std::cerr << "WSAStartup failed: " << startup << '\n';
+        SetConsoleCtrlHandler(console_control, FALSE);
+        CloseHandle(g_stop);
+        return 1;
+    }
     SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     sockaddr_in address{};
     address.sin_family = AF_INET;
