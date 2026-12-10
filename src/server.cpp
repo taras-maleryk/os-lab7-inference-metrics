@@ -5,14 +5,18 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <psapi.h>
 
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -39,11 +43,39 @@ struct Session {
     std::atomic<bool> closing{false};
     std::atomic<bool> done{false};
     std::string id; // Protected by g_clients_mutex.
+    unsigned subscriptions = 0; // Bit 0: M1; bit 1: M2; same mutex as id.
     std::unordered_set<long long> request_ids; // Client thread only.
 };
 
 std::mutex g_clients_mutex;
 std::vector<std::shared_ptr<Session>> g_clients;
+std::mutex g_journal_mutex;
+std::ofstream g_journal;
+
+std::string csv(const std::string& field) {
+    std::string value = "\"";
+    for (char c : field) { if (c == '"') value += '"'; value += c; }
+    return value + '"';
+}
+
+void journal(const std::string& client, const std::string& request, const std::string& operation,
+    const std::string& result, const std::string& object = "-") {
+    std::lock_guard<std::mutex> lock(g_journal_mutex);
+    SYSTEMTIME time{};
+    GetLocalTime(&time); // Same local millisecond timestamp as Aggregator.
+    g_journal << std::setfill('0') << std::setw(4) << time.wYear << '-'
+        << std::setw(2) << time.wMonth << '-' << std::setw(2) << time.wDay << ' '
+        << std::setw(2) << time.wHour << ':' << std::setw(2) << time.wMinute << ':'
+        << std::setw(2) << time.wSecond << '.' << std::setw(3) << time.wMilliseconds
+        << ',' << GetCurrentProcessId() << ",MetricsServer," << csv(client) << ','
+        << csv(request) << ',' << csv(operation) << ',' << csv(result) << ',' << csv(object) << '\n';
+    g_journal.flush();
+}
+
+std::string session_id(const std::shared_ptr<Session>& client) {
+    std::lock_guard<std::mutex> lock(g_clients_mutex);
+    return client->id.empty() ? "-" : client->id;
+}
 
 std::vector<std::string> split(const std::string& line) {
     std::vector<std::string> fields;
@@ -156,8 +188,8 @@ bool exchange(const std::string& request, Clock::time_point deadline,
 }
 
 // Nonblocking send and a single deadline cover partial writes and slow readers.
-bool send_all(const std::shared_ptr<Session>& client, const std::string& frame) {
-    const auto deadline = Clock::now() + std::chrono::milliseconds(1000);
+bool send_all(const std::shared_ptr<Session>& client, const std::string& frame,
+    Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(1000)) {
     std::unique_lock<std::timed_mutex> lock(client->write_mutex, std::defer_lock);
     if (!lock.try_lock_until(deadline)) {
         client->closing = true;
@@ -184,18 +216,44 @@ bool send_all(const std::shared_ptr<Session>& client, const std::string& frame) 
     return false;
 }
 
+void broadcast_slow(const std::string& event, const std::string& model_name, const std::string& ms) {
+    std::vector<std::shared_ptr<Session>> recipients;
+    {
+        std::lock_guard<std::mutex> lock(g_clients_mutex);
+        const unsigned bit = model_name == "M1" ? 1u : 2u;
+        for (const auto& client : g_clients)
+            if (!client->closing && (client->subscriptions & bit)) recipients.push_back(client);
+    }
+    const std::string frame = "EVT;SLOW;" + event + ";" + model_name + ";" + ms + "\n";
+    // One bounded budget for the whole fanout, without holding the clients mutex.
+    const auto deadline = Clock::now() + std::chrono::milliseconds(1000);
+    for (const auto& recipient : recipients) {
+        const bool sent = send_all(recipient, frame, deadline);
+        journal(session_id(recipient), "SLOW", "SLOW", sent ? "SENT" : "SEND_FAILED", event);
+    }
+}
+
 bool handle_frame(const std::shared_ptr<Session>& client, const std::string& line) {
     const auto f = split(line);
     long long rid = 0;
     const bool valid_rid = f.size() > 1 && number(f[1], 1, (std::numeric_limits<long long>::max)(), rid);
     const std::string req = valid_rid ? f[1] : "0";
-    auto error = [&](const std::string& code) { return send_all(client, "RES;" + req + ";ERR;" + code + "\n"); };
+    const std::string operation = f.size() > 3 ? f[3] : "PARSE";
+    const std::string object = f.size() > 4 ? f[4] : "-";
+    auto error = [&](const std::string& code) {
+        journal(session_id(client), req, operation, "ERR:" + code, object);
+        if (code == "HELPER_ERROR") journal(session_id(client), req, "IPC", "ERR:HELPER_ERROR", operation);
+        return send_all(client, "RES;" + req + ";ERR;" + code + "\n");
+    };
     if (f.size() < 4 || f[0] != "REQ" || !valid_rid || !valid_id(f[2]) ||
         line.find_first_of("\r\n") != std::string::npos || line.find('\0') != std::string::npos)
         return error("BAD_REQUEST");
     if (!client->request_ids.insert(rid).second) return error("BAD_REQUEST");
     const auto& op = f[3];
-    auto ok = [&](const std::string& data) { return send_all(client, "RES;" + req + ";OK;" + data + "\n"); };
+    auto ok = [&](const std::string& data) {
+        journal(session_id(client), req, op, "OK", object);
+        return send_all(client, "RES;" + req + ";OK;" + data + "\n");
+    };
     if (op == "HELLO") {
         if (f.size() != 4) return error("BAD_REQUEST");
         std::string failure;
@@ -217,6 +275,27 @@ bool handle_frame(const std::shared_ptr<Session>& client, const std::string& lin
         else if (client->id != f[2]) state_error = "BAD_REQUEST";
     }
     if (!state_error.empty()) return error(state_error);
+    if (op == "SUB_ALERT") {
+        if (f.size() != 5 || (!model(f[4]) && f[4] != "ALL")) return error("BAD_REQUEST");
+        {
+            std::lock_guard<std::mutex> lock(g_clients_mutex);
+            client->subscriptions |= f[4] == "ALL" ? 3u : (f[4] == "M1" ? 1u : 2u);
+        }
+        return ok("SUBSCRIBED;" + f[4]);
+    }
+    if (op == "METRICS") {
+        if (f.size() != 4) return error("BAD_REQUEST");
+        FILETIME created{}, exited{}, kernel{}, user{};
+        PROCESS_MEMORY_COUNTERS memory{};
+        if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user) ||
+            !GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory))) return error("HELPER_ERROR");
+        ULARGE_INTEGER k{}, u{};
+        k.LowPart = kernel.dwLowDateTime; k.HighPart = kernel.dwHighDateTime;
+        u.LowPart = user.dwLowDateTime; u.HighPart = user.dwHighDateTime;
+        return ok("pid=" + std::to_string(GetCurrentProcessId()) + ";cpu_ms=" +
+            std::to_string((k.QuadPart + u.QuadPart) / 10000) + ";ram_kb=" +
+            std::to_string(memory.WorkingSetSize / 1024));
+    }
     if (op == "QUIT") {
         if (f.size() != 4) return error("BAD_REQUEST");
         ok("BYE");
@@ -267,7 +346,10 @@ bool handle_frame(const std::shared_ptr<Session>& client, const std::string& lin
     return false;
     });
     if (!exchanged) return error("HELPER_ERROR");
-    return helper_error ? error(response) : ok(response);
+    if (helper_error) return error(response);
+    const bool sent = ok(response);
+    if (op == "OBS" && f[8] == "OK" && ms >= 300) broadcast_slow(f[4], f[5], std::to_string(ms));
+    return sent;
 }
 
 void serve_client(std::shared_ptr<Session> client) {
@@ -280,18 +362,27 @@ void serve_client(std::shared_ptr<Session> client) {
         timeval timeout{0, 100000};
         const int ready = select(0, &reads, nullptr, nullptr, &timeout);
         if (ready == 0) continue;
-        if (ready == SOCKET_ERROR) break;
+        if (ready == SOCKET_ERROR) {
+            journal(session_id(client), "0", "RECV", "WSA:" + std::to_string(WSAGetLastError()));
+            break;
+        }
         char chunk[512];
         const int n = recv(client->socket, chunk, sizeof(chunk), 0);
         if (n == 0) break;
         if (n == SOCKET_ERROR) {
             if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
+            journal(session_id(client), "0", "RECV", "WSA:" + std::to_string(WSAGetLastError()));
             break;
         }
         for (int i = 0; i < n && keep; ++i) {
             buffer.push_back(chunk[i]);
             if (buffer.size() > 512 || (buffer.size() == 512 && chunk[i] != '\n')) {
-                send_all(client, "RES;0;ERR;BAD_REQUEST\n");
+                const auto f = split(buffer);
+                long long rid = 0;
+                const std::string req = f.size() > 1 && number(f[1], 1,
+                    (std::numeric_limits<long long>::max)(), rid) ? f[1] : "0";
+                journal(session_id(client), req, "FRAME", "ERR:BAD_REQUEST", "TOO_LONG");
+                send_all(client, "RES;" + req + ";ERR;BAD_REQUEST\n");
                 keep = false; // Close instead of buffering an unlimited invalid frame.
             } else if (chunk[i] == '\n') {
                 buffer.pop_back();
@@ -300,6 +391,12 @@ void serve_client(std::shared_ptr<Session> client) {
                 buffer.clear();
             }
         }
+    }
+    journal(session_id(client), "0", "DISCONNECT", buffer.empty() ? "CLOSED" : "INCOMPLETE_FRAME");
+    {
+        std::lock_guard<std::mutex> lock(g_clients_mutex);
+        client->closing = true;
+        client->subscriptions = 0;
     }
     {
         std::lock_guard<std::timed_mutex> lock(client->write_mutex);
@@ -323,6 +420,9 @@ int main(int argc, char** argv) {
     }
     g_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!g_stop) return 1;
+    g_journal.open("server_journal.csv", std::ios::trunc);
+    if (!g_journal) { std::cerr << "Cannot open server_journal.csv\n"; CloseHandle(g_stop); return 1; }
+    g_journal << "timestamp,pid,role,client_id,request_id,operation,result,object_id\n";
     SetConsoleCtrlHandler(console_control, TRUE);
     WSADATA wsa{};
     const int startup = WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -349,6 +449,7 @@ int main(int argc, char** argv) {
     }
     std::cout << "[MetricsServer] PID=" << GetCurrentProcessId()
         << " listening on 127.0.0.1:" << port << std::endl;
+    journal("-", "0", "START", "OK", std::to_string(port));
     struct Worker { std::shared_ptr<Session> client; std::thread thread; };
     std::vector<Worker> workers;
     while (!stopping()) {
@@ -379,6 +480,7 @@ int main(int argc, char** argv) {
             continue;
         }
         auto client = std::make_shared<Session>(socket);
+        journal("-", "0", "CONNECT", "OK");
         {
             std::lock_guard<std::mutex> lock(g_clients_mutex);
             g_clients.push_back(client);
@@ -389,9 +491,15 @@ int main(int argc, char** argv) {
     for (auto& worker : workers) worker.client->closing = true;
     for (auto& worker : workers) worker.thread.join();
     g_clients.clear();
+    // The helper supports SHUTDOWN; do it only after all client transactions end.
+    const bool helper_stopped = exchange("SHUTDOWN;1;SERVER\n", Clock::now() + std::chrono::milliseconds(1000),
+        [](const std::string& reply) { return reply == "ACK;1;SHUTDOWN;OK"; });
+    journal("-", "1", "SHUTDOWN", helper_stopped ? "OK" : "ERR:HELPER_ERROR");
+    close_pipe();
     WSACleanup();
     SetConsoleCtrlHandler(console_control, FALSE);
     CloseHandle(g_stop);
     std::cout << "[MetricsServer] Stopped cleanly." << std::endl;
+    journal("-", "0", "STOP", "OK");
     return 0;
 }
